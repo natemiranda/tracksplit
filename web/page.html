@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tracksplit</title>
+<style>
+  /* Prototype styling only. Restyle freely; the page talks to app.py through
+     /api/config, /api/choose, /api/parse and /api/cut. */
+  body { font: 15px/1.4 -apple-system, system-ui, sans-serif; max-width: 1000px; margin: 24px auto; padding: 0 16px; }
+  label { display: block; margin: 14px 0 4px; font-weight: 600; }
+  label.inline { display: inline; font-weight: normal; margin: 0; }
+  input[type=text], textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 6px; }
+  textarea { height: 140px; }
+  .row { display: flex; gap: 10px; align-items: center; }
+  .hint { color: #666; font-size: 13px; font-weight: normal; }
+  #offset { width: 90px; }
+  #file-name { color: #333; overflow-wrap: anywhere; }
+  #file-name.none { color: #888; }
+  table { border-collapse: collapse; width: 100%; margin-top: 16px; font-size: 14px; }
+  th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid #ddd; vertical-align: top; }
+  td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tr.skipped td { color: #aaa; text-decoration: line-through; }
+  tr.skipped td:first-child { text-decoration: none; }
+  tr.short td.len { color: #b45309; }
+  #status, #dl-status { margin: 14px 0; white-space: pre-wrap; }
+  .error { color: #b91c1c; }
+  button { font: inherit; padding: 6px 14px; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+  .tabs button[aria-selected=true] { font-weight: 600; background: #222; color: #fff; border: 1px solid #222; }
+  .folder { display: flex; gap: 10px; align-items: center; margin: 0 0 16px; padding: 10px 12px; background: #f4f4f4; }
+  .folder b { white-space: nowrap; }
+  #folder-path { flex: 1; overflow-wrap: anywhere; }
+  [hidden] { display: none !important; }
+  .warn { border: 1px solid #b45309; padding: 8px 12px; margin-bottom: 14px; white-space: pre-wrap; font-size: 14px; }
+  progress { width: 100%; height: 14px; }
+  hr { border: 0; border-top: 1px solid #ddd; margin: 24px 0 16px; }
+  details > summary { cursor: pointer; }
+  pre.cmd { background: #f4f4f4; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>Tracksplit</h1>
+
+<div class="folder">
+  <b>Sets folder</b>
+  <span id="folder-path">Loading…</span>
+  <button id="choose-folder">Choose Folder…</button>
+</div>
+
+<div class="tabs" role="tablist">
+  <button role="tab" id="tab-download" aria-selected="false">Download</button>
+  <button role="tab" id="tab-split" aria-selected="false">Split</button>
+</div>
+
+<!-- Download: builds a yt-dlp command to copy into Terminal. Nothing is
+     downloaded by this page. -->
+<section id="panel-download" hidden>
+  <div id="tools-warn" class="warn" hidden></div>
+
+  <label for="dl-url">Video link</label>
+  <input type="text" id="dl-url" placeholder="Paste the link from your address bar">
+
+  <label for="dl-album">Album name <span class="hint">(optional, becomes the set's file name and the album in Split)</span></label>
+  <input type="text" id="dl-album" placeholder="Defaults to the video title">
+
+  <p class="hint">Saves into the sets folder above.</p>
+
+  <p class="row">
+    <input type="checkbox" id="dl-thumb" checked>
+    <label class="inline" for="dl-thumb">Save the thumbnail for cover art</label>
+  </p>
+
+  <p class="row">
+    <button id="dl-go" disabled>Download</button>
+    <button id="dl-cancel" hidden>Cancel</button>
+  </p>
+  <div id="dl-status"></div>
+  <div id="dl-progress" hidden>
+    <progress id="dl-bar" max="100"></progress>
+    <div id="dl-line" class="hint"></div>
+  </div>
+  <div id="dl-done" class="row" hidden>
+    <span id="dl-done-text"></span>
+    <button id="dl-to-split">Go to Split</button>
+  </div>
+
+  <details id="dl-out" style="margin-top:20px" hidden>
+    <summary class="hint">Run it in Terminal instead</summary>
+    <pre class="cmd" id="dl-cmd"></pre>
+    <button id="dl-copy">Copy command</button>
+  </details>
+
+  <hr>
+  <p class="row">
+    <button id="up-go">Update yt-dlp</button>
+    <span id="up-line" class="hint"></span>
+  </p>
+</section>
+
+<!-- Split: cuts a downloaded set into tagged MP3s. -->
+<section id="panel-split" hidden>
+  <label>Set file</label>
+  <div class="row">
+    <button id="choose">Choose File…</button>
+    <span id="file-name" class="none">No file chosen</span>
+  </div>
+
+  <label for="text">Tracklist <span class="hint">(paste track timestamps here)</span></label>
+  <textarea id="text"></textarea>
+
+  <label for="offset">Offset in seconds <span class="hint">(positive shifts every timestamp later, negative earlier)</span></label>
+  <input type="text" id="offset" value="0">
+
+  <div id="status"></div>
+  <div id="summary"></div>
+  <table id="table" hidden>
+    <thead><tr><th>Skip</th><th>#</th><th>Start</th><th>End</th><th>Length</th><th>Artist</th><th>Title</th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <p><button id="go" disabled>Cut tracks</button></p>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+
+/* ---------- Tabs ---------- */
+
+function showTab(name) {
+  for (const t of ["download", "split"]) {
+    $("tab-" + t).setAttribute("aria-selected", String(t === name));
+    $("panel-" + t).hidden = t !== name;
+  }
+}
+$("tab-download").onclick = () => showTab("download");
+$("tab-split").onclick = () => showTab("split");
+showTab("download");  // always start on Download
+
+/* ---------- Download tab ---------- */
+
+const shellQuote = s => "'" + s.replace(/'/g, "'\\''") + "'";
+
+// Returns a clean link, or null if the text isn't a usable link.
+function cleanLink(raw) {
+  raw = raw.trim();
+  if (!raw || /\s/.test(raw)) return null;
+  if (/^[A-Za-z0-9_-]{11}$/.test(raw)) return "https://www.youtube.com/watch?v=" + raw;
+  let url;
+  try { url = new URL(/^https?:\/\//i.test(raw) ? raw : "https://" + raw); }
+  catch (e) { return null; }
+  if (!url.hostname.includes(".")) return null;
+  const host = url.hostname.replace(/^(www|m|music)\./, "");
+  let id = null;
+  if (host === "youtu.be") {
+    id = url.pathname.slice(1).split("/")[0];
+  } else if (host === "youtube.com") {
+    id = url.searchParams.get("v");
+    const m = url.pathname.match(/^\/(?:shorts|live|embed)\/([^/]+)/);
+    if (!id && m) id = m[1];
+  } else {
+    return url.href;  // Another site yt-dlp supports (SoundCloud, Mixcloud...): use as is.
+  }
+  return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? "https://www.youtube.com/watch?v=" + id : null;
+}
+
+// Quote the folder, but leave a leading ~ outside the quotes so the shell expands it.
+// The album name, made safe as a file name and for yt-dlp's % templates. Empty
+// means use the video title.
+function albumName() {
+  return $("dl-album").value
+    .replace(/[\/:]/g, "-").replace(/[\\?*"<>|\x00-\x1f]/g, "")
+    .replace(/\s+/g, " ").trim().replace(/^\.+|\.+$/g, "").replace(/%/g, "%%");
+}
+
+function outputTemplate(dir) {
+  dir = dir.trim().replace(/\/+$/, "") || ".";
+  const name = albumName() || "%(title)s";
+  const rest = `/${name}/${name}.%(ext)s`;  // one folder per set
+  if (dir === "~") return "~" + shellQuote(rest);
+  if (dir.startsWith("~/")) return "~/" + shellQuote(dir.slice(2) + rest);
+  return shellQuote(dir + rest);
+}
+
+let dlLink = null;
+
+function buildCommand() {
+  const raw = $("dl-url").value;
+  const link = cleanLink(raw);
+  dlLink = link;
+  updateButtons();
+  if (!raw.trim()) {
+    $("dl-out").hidden = true; $("dl-status").textContent = ""; return;
+  }
+  if (!link) {
+    $("dl-out").hidden = true;
+    $("dl-status").textContent = "That doesn't look like a video link.";
+    $("dl-status").className = "error";
+    return;
+  }
+  $("dl-status").textContent = ""; $("dl-status").className = "";
+  const parts = [
+    "yt-dlp", "--no-playlist",
+    "-f", shellQuote("bestaudio[ext=m4a]/bestaudio"),
+  ];
+  if ($("dl-thumb").checked) parts.push("--write-thumbnail", "--convert-thumbnails", "jpg");
+  parts.push("-o", outputTemplate(setsDir), shellQuote(link));
+  $("dl-cmd").textContent = parts.join(" ");
+  $("dl-out").hidden = false;
+}
+
+["dl-url", "dl-album"].forEach(id => $(id).addEventListener("input", buildCommand));
+$("dl-thumb").addEventListener("change", buildCommand);
+
+async function copyText(text, button) {
+  const label = button.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = "Copied";
+  } catch (e) {
+    try {  // the app window may block the clipboard API; the server can copy instead
+      await api("copy", { text });
+      button.textContent = "Copied";
+    } catch (e2) {
+      button.textContent = "Select and copy it manually";
+    }
+  }
+  setTimeout(() => { button.textContent = label; }, 1500);
+}
+$("dl-copy").onclick = () => copyText($("dl-cmd").textContent, $("dl-copy"));
+
+// The shared sets folder. Download saves into it and Split's file picker opens there.
+let setsDir = "";
+
+function showFolder(dir) {
+  setsDir = dir;
+  $("folder-path").textContent = dir;
+  buildCommand();
+}
+
+fetch("/api/config").then(r => r.json()).then(c => showFolder(c.sets_dir)).catch(() => {
+  $("folder-path").textContent = "Couldn't reach the server.";
+});
+
+$("choose-folder").onclick = async () => {
+  try {
+    const res = await fetch("/api/choose-folder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Something went wrong.");
+    showFolder(data.sets_dir);
+  } catch (e) { $("folder-path").textContent = e.message; }
+};
+
+/* ---------- Download and update jobs ---------- */
+
+let dlRunning = false, upRunning = false, ytdlpInstalled = true;
+let jobTimer = null;
+
+function updateButtons() {
+  $("dl-go").disabled = dlRunning || upRunning || !dlLink;
+  $("dl-cancel").hidden = !dlRunning;
+  $("up-go").disabled = dlRunning || upRunning;
+}
+
+async function getJson(path) {
+  const res = await fetch(path);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Something went wrong.");
+  return data;
+}
+
+function showDownload(s) {
+  dlRunning = s.state === "running";
+  $("dl-progress").hidden = !dlRunning;
+  if (dlRunning) {
+    const bar = $("dl-bar");
+    if (s.percent == null) bar.removeAttribute("value"); else bar.value = s.percent;
+    const bits = [];
+    if (s.percent != null) bits.push(s.percent.toFixed(1) + "%");
+    if (s.speed) bits.push(s.speed);
+    if (s.eta) bits.push("ETA " + s.eta);
+    $("dl-line").textContent = (bits.join("  ") + "  " + s.stage).trim();
+    $("dl-done").hidden = true;
+    $("dl-status").textContent = ""; $("dl-status").className = "";
+  } else if (s.state === "done") {
+    const name = s.file ? s.file.split("/").pop() : "the set";
+    $("dl-done-text").textContent = "Downloaded " + name;
+    $("dl-done").hidden = false;
+    if (s.file) { selectSetFile(s.file); showTab("split"); }
+  } else if (s.state === "error") {
+    $("dl-done").hidden = true;
+    $("dl-status").textContent = s.error;
+    $("dl-status").className = "error";
+  } else if (s.state === "cancelled") {
+    $("dl-done").hidden = true;
+    $("dl-status").textContent = "Cancelled. A partial file may be left in the set's folder.";
+    $("dl-status").className = "";
+  }
+  updateButtons();
+}
+
+function showUpdate(s) {
+  upRunning = s.state === "running";
+  if (upRunning) $("up-line").textContent = s.stage || "Working…";
+  else if (s.state === "done") { $("up-line").textContent = s.message; loadTools(); }
+  else if (s.state === "error") $("up-line").textContent = "Failed: " + s.error;
+  updateButtons();
+}
+
+function pollJob(kind) {
+  clearInterval(jobTimer);
+  const tick = async () => {
+    try {
+      const s = await getJson("/api/" + kind + "/status");
+      (kind === "download" ? showDownload : showUpdate)(s);
+      if (s.state !== "running") clearInterval(jobTimer);
+    } catch (e) { clearInterval(jobTimer); }
+  };
+  jobTimer = setInterval(tick, 700);
+  tick();
+}
+
+$("dl-go").onclick = async () => {
+  $("dl-done").hidden = true;
+  try {
+    await api("download/start", { url: dlLink, album: $("dl-album").value, thumb: $("dl-thumb").checked });
+    dlRunning = true; updateButtons();
+    pollJob("download");
+  } catch (e) {
+    $("dl-status").textContent = e.message; $("dl-status").className = "error";
+  }
+};
+$("dl-cancel").onclick = () => api("download/cancel").catch(() => {});
+$("dl-to-split").onclick = () => showTab("split");
+
+$("up-go").onclick = async () => {
+  $("up-line").textContent = "Starting…";
+  try {
+    await api("update/start");
+    upRunning = true; updateButtons();
+    pollJob("update");
+  } catch (e) { $("up-line").textContent = e.message; }
+};
+
+// Show which tools are missing, and the yt-dlp version next to the update button.
+async function loadTools() {
+  try {
+    const { tools } = await getJson("/api/tools");
+    const missing = tools.filter(t => !t.ok);
+    const warn = $("tools-warn");
+    warn.hidden = missing.length === 0;
+    warn.textContent = missing.map(t =>
+      t.name + " not found" + (t.required ? "" : " (optional, but YouTube may fail without it)") +
+      ". " + t.hint).join("\n");
+    const y = tools.find(t => t.name === "yt-dlp");
+    ytdlpInstalled = !!(y && y.ok);
+    $("up-go").textContent = ytdlpInstalled ? "Update yt-dlp" : "Install yt-dlp";
+    if (!upRunning && ytdlpInstalled && y.version && !$("up-line").textContent)
+      $("up-line").textContent = "Installed: " + y.version;
+  } catch (e) {}
+}
+
+/* ---------- Split tab ---------- */
+
+let setPath = "";
+let skip = new Set();
+let lastText = null;
+let timer = null;
+let busy = false;
+
+function fmt(sec) {
+  sec = Math.max(0, Math.round(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  const pad = n => String(n).padStart(2, "0");
+  return h ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+function status(msg, isError) {
+  $("status").textContent = msg || "";
+  $("status").className = isError ? "error" : "";
+}
+
+async function api(name, body) {
+  const res = await fetch("/api/" + name, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Something went wrong.");
+  return data;
+}
+
+function payload() {
+  return {
+    path: setPath,
+    text: $("text").value,
+    offset: $("offset").value,
+    skip: [...skip],
+  };
+}
+
+function clearPreview() {
+  $("table").hidden = true; $("summary").textContent = ""; $("go").disabled = true;
+}
+
+function render(data) {
+  const tbody = $("table").querySelector("tbody");
+  tbody.innerHTML = "";
+  for (const r of data.rows) {
+    const tr = document.createElement("tr");
+    if (r.skip) tr.className = "skipped";
+    else if (r.length < 60) tr.className = "short";
+    const cells = ["", r.skip ? "" : r.number, fmt(r.start), fmt(r.end), fmt(r.length), r.artist, r.title];
+    cells.forEach((v, i) => {
+      const td = document.createElement("td");
+      if (i >= 1 && i <= 4) td.className = "num" + (i === 4 ? " len" : "");
+      if (i === 0) {
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = r.skip;
+        cb.disabled = r.empty;
+        cb.title = r.empty ? "Under a second long, always skipped" : "";
+        cb.onchange = () => {
+          cb.checked ? skip.add(r.index) : skip.delete(r.index);
+          preview();
+        };
+        td.appendChild(cb);
+      } else {
+        td.textContent = v;
+      }
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  }
+  const kept = data.rows.filter(r => !r.skip).length;
+  const cover = data.cover
+    ? `Cover art: ${data.cover} (center square crop).`
+    : "No cover art found (looks for an image with the same name as the set, or the only image in its folder).";
+  $("summary").textContent =
+    `${data.rows.length} tracks found, ${kept} will be cut. Set length ${fmt(data.duration)}. ${cover}\n` +
+    `Files go to: ${data.folder}`;
+  $("summary").style.whiteSpace = "pre-wrap";
+  $("table").hidden = false;
+  $("go").disabled = kept === 0;
+}
+
+async function preview() {
+  if (busy) return;
+  if (!setPath || !$("text").value.trim()) { clearPreview(); return; }
+  // New tracklist text means row numbers changed, so skips no longer apply.
+  if ($("text").value !== lastText) { skip.clear(); lastText = $("text").value; }
+  try {
+    const data = await api("parse", payload());
+    status("");
+    render(data);
+  } catch (e) {
+    status(e.message, true);
+    clearPreview();
+  }
+}
+
+function previewSoon() {
+  clearTimeout(timer);
+  timer = setTimeout(preview, 400);
+}
+
+["text", "offset"].forEach(id => $(id).addEventListener("input", previewSoon));
+
+function selectSetFile(path) {
+  setPath = path;
+  $("file-name").textContent = path.split("/").pop();
+  $("file-name").title = path;
+  $("file-name").className = "";
+  preview();
+}
+
+$("choose").onclick = async () => {
+  try {
+    const data = await api("choose");
+    if (data.path) selectSetFile(data.path);
+  } catch (e) { status(e.message, true); }
+};
+
+$("go").onclick = async () => {
+  busy = true;
+  $("go").disabled = true;
+  status("Working… a full set takes up to a minute or so. The folder opens when it's done.");
+  try {
+    const data = await api("cut", payload());
+    status(`Done. Wrote ${data.files.length} tracks to ${data.folder}`);
+  } catch (e) {
+    status(e.message, true);
+  } finally {
+    busy = false;
+    $("go").disabled = false;
+  }
+};
+
+loadTools();
+for (const kind of ["download", "update"]) {
+  getJson("/api/" + kind + "/status")
+    .then(s => { if (s.state === "running") { (kind === "download" ? showDownload : showUpdate)(s); pollJob(kind); } })
+    .catch(() => {});
+}
+</script>
+</body>
+</html>
